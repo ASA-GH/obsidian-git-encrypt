@@ -19,11 +19,11 @@ export async function renderAdvancedSection(
 ): Promise<void> {
 	const itemEl = createSettingGroup(containerEl, "Advanced settings");
 
-	// Migration warning — local files become encrypted after first pull.
+	// Data model — local files stay plaintext while the remote is encrypted.
 	renderWarningCallout(
 		itemEl,
-		"Local files will be encrypted",
-		"After your first pull, your `.md` files in the vault will contain encrypted binary data. This is expected — the plugin decrypts them on-the-fly in Obsidian. Your files in the OS file manager will look unreadable without the master key.",
+		"Local files stay plaintext",
+		"Your vault files remain plaintext on this device. Only protected fields on the remote are encrypted. Back up your master key before synchronizing.",
 	);
 
 	// Sync explanation — clarifies what git-remote-crypto does on push/pull.

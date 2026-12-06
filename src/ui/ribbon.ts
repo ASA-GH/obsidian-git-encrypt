@@ -8,6 +8,7 @@ import GitEncryptPlugin from "../main";
  */
 export class GitRibbon {
 	private readonly plugin: GitEncryptPlugin;
+	private operationInProgress = false;
 
 	/**
 	 * Creates a new GitRibbon instance.
@@ -95,15 +96,23 @@ export class GitRibbon {
 		menu.showAtMouseEvent(evt);
 	}
 
-	/** Helper: run an async Git operation and show result or error as a Notice. */
+	/** Helper: serialize ribbon operations and show real result or error Notices. */
 	private async runGitOp(
 		name: string,
-		promise: Promise<string | null>,
+		operation: () => Promise<string | null>,
 		onSuccess: (output: string) => string,
 	): Promise<void> {
+		if (this.operationInProgress) {
+			new Notice(`${name} is already in progress.`, 6000);
+			return;
+		}
+
+		this.operationInProgress = true;
 		try {
-			const output = await promise;
-			if (output) {
+			const output = await operation();
+			if (output === null) {
+				new Notice(`${name} is not available on this platform.`, 10000);
+			} else if (output) {
 				new Notice(onSuccess(output), 6000);
 			} else {
 				new Notice(`${name} completed (no output).`, 6000);
@@ -112,6 +121,8 @@ export class GitRibbon {
 			const message =
 				error instanceof Error ? error.message : String(error);
 			new Notice(`${name} failed: ${message}`, 10000);
+		} finally {
+			this.operationInProgress = false;
 		}
 	}
 
@@ -151,7 +162,7 @@ export class GitRibbon {
 	private async handleCommit() {
 		await this.runGitOp(
 			"Commit",
-			this.plugin.sys.cryptoCommit(),
+			() => this.plugin.sys.cryptoCommit(),
 			(output) => `Committed: ${output.trim().slice(0, 50)}`,
 		);
 	}
@@ -161,7 +172,7 @@ export class GitRibbon {
 		const branch = this.plugin.settings.branch || "main";
 		await this.runGitOp(
 			"Merge",
-			this.plugin.sys.gitMerge(branch),
+			() => this.plugin.sys.gitMerge(branch),
 			() => `Merged '${branch}' successfully.`,
 		);
 	}
@@ -170,7 +181,7 @@ export class GitRibbon {
 	private async handlePull() {
 		await this.runGitOp(
 			"Pull",
-			this.plugin.sys.cryptoPull(),
+			() => this.plugin.sys.cryptoPull(),
 			(output) => output,
 		);
 	}
@@ -179,7 +190,7 @@ export class GitRibbon {
 	private async handlePush() {
 		await this.runGitOp(
 			"Push",
-			this.plugin.sys.cryptoPush(),
+			() => this.plugin.sys.cryptoPush(),
 			(output) => output,
 		);
 	}

@@ -16,7 +16,9 @@ export type NativeModule =
 	| "crypto"
 	| "child_process"
 	| "electron"
-	| "git-remote-crypto";
+	| "git-remote-crypto"
+	| "isomorphic-git"
+	| "isomorphic-git/http/node";
 
 export function getNativeModule(moduleName: NativeModule): unknown {
 	if (isMobile) return null;

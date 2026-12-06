@@ -32,7 +32,7 @@ describe("SystemService.execDesktopCommand", () => {
 		mockGetModule.mockImplementation((name: string) => {
 			if (name === "child_process") {
 				return {
-					exec: (_cmd: string, cb: (err: unknown, stdout: string) => void) => {
+					exec: (_cmd: string, _options: { cwd?: string }, cb: (err: unknown, stdout: string) => void) => {
 						cb(null, "  user@email.com  ");
 					},
 				};
@@ -48,7 +48,7 @@ describe("SystemService.execDesktopCommand", () => {
 		mockGetModule.mockImplementation((name: string) => {
 			if (name === "child_process") {
 				return {
-					exec: (_cmd: string, cb: (err: unknown, stdout: string) => void) => {
+					exec: (_cmd: string, _options: { cwd?: string }, cb: (err: unknown, stdout: string) => void) => {
 						cb(null, "");
 					},
 				};
@@ -64,7 +64,7 @@ describe("SystemService.execDesktopCommand", () => {
 		mockGetModule.mockImplementation((name: string) => {
 			if (name === "child_process") {
 				return {
-					exec: (_cmd: string, cb: (err: unknown, stdout: string) => void) => {
+					exec: (_cmd: string, _options: { cwd?: string }, cb: (err: unknown, stdout: string) => void) => {
 						cb(new Error("command failed"), "");
 					},
 				};
@@ -96,7 +96,7 @@ describe("SystemService.getGitGlobalUser (desktop)", () => {
 		mockGetModule.mockImplementation((name: string) => {
 			if (name === "child_process") {
 				return {
-					exec: (cmd: string, cb: (err: unknown, stdout: string) => void) => {
+					exec: (cmd: string, _options: { cwd?: string }, cb: (err: unknown, stdout: string) => void) => {
 						callOrder++;
 						if (callOrder === 1) cb(null, " Test User ");
 						else cb(null, " test@example.com ");
@@ -114,7 +114,7 @@ describe("SystemService.getGitGlobalUser (desktop)", () => {
 		mockGetModule.mockImplementation((name: string) => {
 			if (name === "child_process") {
 				return {
-					exec: (_cmd: string, cb: (err: unknown, stdout: string) => void) => {
+					exec: (_cmd: string, _options: { cwd?: string }, cb: (err: unknown, stdout: string) => void) => {
 						cb(null, "");
 					},
 				};
@@ -138,7 +138,7 @@ describe("SystemService.getGitSshKeyPath (desktop)", () => {
 		mockGetModule.mockImplementation((name: string) => {
 			if (name === "child_process") {
 				return {
-					exec: (_cmd: string, cb: (err: unknown, stdout: string) => void) => {
+					exec: (_cmd: string, _options: { cwd?: string }, cb: (err: unknown, stdout: string) => void) => {
 						cb(null, "ssh -i /home/test/.ssh/my_key");
 					},
 				};
@@ -157,7 +157,7 @@ describe("SystemService.getGitSshKeyPath (desktop)", () => {
 		mockGetModule.mockImplementation((name: string) => {
 			if (name === "child_process") {
 				return {
-					exec: (_cmd: string, cb: (err: unknown, stdout: string) => void) => {
+					exec: (_cmd: string, _options: { cwd?: string }, cb: (err: unknown, stdout: string) => void) => {
 						cb(null, "");
 					},
 				};
@@ -184,7 +184,7 @@ describe("SystemService.getGitSshKeyPath (desktop)", () => {
 		mockGetModule.mockImplementation((name: string) => {
 			if (name === "child_process") {
 				return {
-					exec: (_cmd: string, cb: (err: unknown, stdout: string) => void) => {
+					exec: (_cmd: string, _options: { cwd?: string }, cb: (err: unknown, stdout: string) => void) => {
 						cb(null, "");
 					},
 				};

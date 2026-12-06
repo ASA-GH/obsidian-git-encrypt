@@ -1,7 +1,6 @@
 import { Notice, Setting } from "obsidian";
 import type GitEncryptPlugin from "../../main";
 import { createSettingGroup, renderWarningCallout } from "../ui";
-import { isMobilePlatform } from "../platform";
 import { validateRepositoryUrl } from "../validators";
 import type { TransportType } from "../types";
 
@@ -45,7 +44,7 @@ export async function renderRepositorySection(
 			+ "The remote will never contain plaintext notes.",
 	});
 	bodyEl.createEl("a", {
-		href: "https://github.com/antonmedv/obsidian-git-encrypt/blob/main/README.md",
+		href: "https://github.com/ASA-GH/obsidian-git-encrypt/blob/main/README.md",
 		text: "Learn more about how encryption works →",
 	});
 
@@ -55,7 +54,7 @@ export async function renderRepositorySection(
 		.addDropdown((dropdown) =>
 			dropdown
 				.addOption("https", "HTTPS")
-				.addOption("ssh", "SSH")
+				.addOption("ssh", "SSH (not supported)")
 				.setValue(plugin.settings.transportType)
 				.onChange(async (val: string) => {
 					plugin.settings.transportType = val as TransportType;
@@ -136,21 +135,12 @@ export async function renderRepositorySection(
 				}),
 		);
 
-	if (!isMobilePlatform) {
-		new Setting(itemEl)
-			.setName("Local path")
-			.setDesc(
-				"Folder inside the vault where the encrypted Git repository will be located.",
-			)
-			.addText((text) =>
-				text
-					.setPlaceholder("Example: .git-encrypted")
-					.setValue(plugin.settings.localPath)
-					.onChange(async (val) => {
-						plugin.settings.localPath = val.trim();
-						await plugin.saveSettings();
-					}),
-			);
+	if (plugin.settings.localPath.trim()) {
+		renderWarningCallout(
+			itemEl,
+			"Repository location changed",
+			"The legacy Local path is ignored. Git metadata now lives in the actual vault root.",
+		);
 	}
 }
 

@@ -17,7 +17,7 @@ export const DEFAULT_SETTINGS: GitEncryptSettings = {
 	excludePatterns: ".obsidian\n.trash\ntemp.*",
 	httpToken: "",
 	httpUsername: "",
-	localPath: ".git-encrypted",
+	localPath: "",
 	masterKeyFilePath: "",
 	masterKeyHex: "",
 	masterKeySource: "manual",

@@ -46,7 +46,7 @@ export interface GitEncryptSettings {
 	/** Username used for HTTPS authentication */
 	httpUsername: string;
 
-	/** Relative vault path to the folder being synchronized */
+	/** Deprecated legacy path; the actual vault root is always used instead. */
 	localPath: string;
 
 	/** Path to the external file containing the master key hex string */

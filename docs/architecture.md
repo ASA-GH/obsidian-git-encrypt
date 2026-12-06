@@ -1,106 +1,122 @@
-# Application Architecture — Git Encrypt
+# Application architecture
 
-C4 model diagrams (PlantUML) for the Git Encrypt Obsidian plugin.
-Open `docs/architecture.puml` in IDEA — содержит Context + Container диаграммы.
-`Ctrl+Shift+A` → "PlantUML Preview".
+## Scope
 
----
+Git Encrypt is an Obsidian desktop plugin that synchronizes actual vault Markdown files with an encrypted Git remote. The verified runtime is Obsidian Desktop/Electron with Node integration and HTTPS transport.
 
-## Context Diagram
+The local vault and primary `.git` are plaintext. Newly pushed protected fields are encrypted on the remote.
 
-**File:** [`architecture.puml`](architecture.puml) (1 блок `@startuml`)
+## Main modules
 
-**Scope:** external systems and users that interact with the plugin ecosystem.
-Covers: Obsidian runtime, remote repositories, keychain/credentials, and the human operator.
-
-5 elements: User, Obsidian, Remote Git Repository, System Keychain.
-5 relationships: user → Obsidian, Obsidian → plugin, plugin → repo, user → repo, plugin → keychain.
-
----
-
-## Container Diagram
-
-**File:** [`architecture.puml`](architecture.puml) (2 блок `@startuml`)
-
-**Scope:** internal structure of the Git Encrypt plugin.
-Covers: entry point, settings tab with its 5 sections, ribbon menu, and the system service layer.
-
-12 containers across 3 boundaries (Settings UI, Services, UI).
-16 relationships between entry point, sections, services, and ribbon.
-
----
-
-## Architecture Notes
-
-### Module Map
-
-| Path | Exports | Purpose |
-|------|---------|---------|
-| `src/main.ts` | `GitEncryptPlugin` class | Entry point, lifecycle, settings persistence, keychain fallback |
-| `src/settings/index.ts` | `GitEncryptSettingTab`, re-exports types/defaults | Settings tab orchestrator; barrel for types and defaults |
-| `src/settings/types.ts` | `GitEncryptSettings`, `TransportType`, `ConflictAction` | Configuration interface and domain types |
-| `src/settings/defaults.ts` | `DEFAULT_SETTINGS` | Default config values |
-| `src/settings/ui.ts` | `createSettingGroup`, `renderCallout`, `renderWarningCallout` | Shared UI helpers for settings sections |
-| `src/settings/platform.ts` | `isMobile`, `isMobilePlatform` | Single import point for `Platform.isMobile` |
-| `src/settings/sections/repository.ts` | `renderRepositorySection` | Transport protocol, repo URL, branch, remote, local path |
-| `src/settings/sections/authentication.ts` | `renderAuthenticationSection` | HTTPS auth, SSH key source/credentials/port |
-| `src/settings/sections/author.ts` | `renderAuthorSection` | Author name/email, git config auto-detect |
-| `src/settings/sections/masterKey.ts` | `renderMasterKeySection` | Key source (keychain/file/manual), generation, validation |
-| `src/settings/sections/advanced.ts` | `renderAdvancedSection` | Auto pull/push, sync interval, exclude patterns, conflicts |
-| `src/services/systemService.ts` | `SystemService` class, result types | All desktop-native operations (shell, fs, keychain, git) |
-| `src/services/cryptoGitService.ts` | `CryptoGitService` class, result types | git-remote-crypto integration: cryptoPull/cryptoPush/cryptoStatus/cryptoCommit |
-| `src/services/nodeContext.ts` | `getNativeModule`, `getModule<T>`, `isMobile` | Safe Node/Electron module loading with mobile guards |
-| `src/ui/ribbon.ts` | `GitRibbon` class | Sidebar ribbon icon + context menu with Git operations |
-
-### Data Flow
-
-#### Plugin Lifecycle
-
-```
-1. Obsidian activates plugin → GitEncryptPlugin.onload()
-2. loadSettings():
-   a. this.loadData() — load from Obsidian's data.json
-   b. merge with DEFAULT_SETTINGS
-   c. if masterKeySource === "keychain":
-      → sys.loadKeyFromKeychain() → decrypt from safeStorage
-      → on failure: fall back to manual, show Notice
-3. sys = new SystemService(this)
-4. cryptoSvc = new CryptoGitService(this)
-5. ribbon = new GitRibbon(this); ribbon.register() → adds ribbon icon
-6. settingsTab = new GitEncryptSettingTab() → addSettingTab()
+```text
+src/
+├── main.ts                         # Plugin lifecycle, settings, keychain loading
+├── services/
+│   ├── cryptoGitService.ts         # Profile, lifecycle, commit/pull/push
+│   ├── systemService.ts            # Native operations, status, errors, keychain
+│   ├── nodeContext.ts              # Guarded Node/Electron module loading
+│   └── vaultFiles.ts               # Vault root and Markdown exclusion filters
+├── settings/                       # Profile and migration settings UI
+└── ui/ribbon.ts                    # Serialized user operations and Notices
 ```
 
-#### Settings Save
+`git-remote-crypto` is loaded dynamically through `nodeContext`. The current local `.tgz` package supplies the validated Node HTTPS manager, object transformation, shadow repository, and encrypted synchronization pipeline.
 
-```
-1. User changes a setting in any section
-2. onChange handler → this.plugin.settings.field = newValue
-                → await this.plugin.saveSettings()
-3. saveSettings() → this.saveData(this.settings) (JSON to data.json)
-4. On reload: loadSettings() reads data.json, merges with defaults
-```
+## Repository layout
 
-#### Git Operations (Ribbon Menu)
+The repository root is the actual value returned by `app.vault.adapter.getBasePath()`:
 
-```
-User clicks ribbon icon → showGitMenu() → creates Menu with 5 items:
-
-  Status    → cryptoSvc.cryptoStatus()   → show summary count
-  Commit    → cryptoSvc.cryptoCommit()   → git add -A + git commit
-  Merge     → sys.gitMerge(branch)       → git merge <branch>
-  Pull      → cryptoSvc.cryptoPull()     → git-remote-crypto pull
-  Push      → cryptoSvc.cryptoPush()     → git-remote-crypto push
-
-All use runGitOp() wrapper → try/catch → Notice(output)
+```text
+<actual vault root>/
+├── .git/
+│   ├── objects/                    # Plaintext local object database
+│   └── remote-crypto/              # Shadow encrypted object database
+├── <actual configDir>/             # Excluded by the consumer
+└── Markdown notes                  # Plaintext working files
 ```
 
-### Platform Abstraction
+The legacy `localPath` is deprecated and ignored. The actual `app.vault.configDir`, `.trash`, `temp.*`, and user exclusions are filtered from Markdown paths before staging.
 
-| Layer | File | Key Exports | Desktop | Mobile |
-|-------|------|-------------|---------|--------|
-| Platform detection | `settings/platform.ts` | `isMobile` | `false` | `true` |
-| Module loader | `services/nodeContext.ts` | `getNativeModule()`, `getModule<T>()` | loads Node modules | returns null |
+## Profile contract
 
-Every service method checks `isMobile` as its first guard:
-- `SystemService` methods return `null` / safe defaults on mobile
-- Settings sections hide platform-incompatible controls (file picker, keychain, git config auto-detect, SSH key path)
+```ts
+{
+  name: "git-encrypt-vault",
+  dir: actualVaultRoot,
+  url: repositoryUrl,
+  ref: branch,
+  remote: remoteName,
+  masterKey,
+  runtime: "node",
+  transport: {
+    type: "https",
+    username: httpUsername,
+    token: httpToken,
+  },
+}
+```
+
+The master key encrypts data. HTTPS credentials only authorize remote access. A profile is recreated when repository settings change, and loading a new master key invalidates the previous manager.
+
+SSH and mobile return explicit unsupported errors instead of using a fallback.
+
+## Repository lifecycle
+
+```text
+getManager(profile)
+    ↓
+Does <vault>/.git exist?
+    ├── Yes → init/configure and reuse the plaintext repository
+    └── No
+         ↓
+Does the remote have heads?
+         ├── Yes → clone and decrypt remote history
+         └── No  → initialize and configure an empty repository
+```
+
+`getRemoteInfo` performs the remote-history check without hiding network or authentication failures. Local filesystem checks use the actual vault root, never the process working directory.
+
+## Commit and push flow
+
+1. `app.vault.getMarkdownFiles()` supplies candidate paths.
+2. The consumer applies `configDir`, `.trash`, `temp.*`, and configured glob exclusions.
+3. The manager stages only those paths and creates a normal plaintext commit with the configured author.
+4. `git-remote-crypto` recursively transforms blobs, tree entry names, and commit messages into an encrypted shadow graph.
+5. The shadow ref is updated only after complete conversion.
+6. Node HTTPS pushes the encrypted ref with `onAuth` credentials.
+
+A failed transformation or network operation returns a visible error and never executes plain Git pull, push, or commit.
+
+## Clone and pull flow
+
+1. Encrypted refs and packfiles are fetched into the shadow repository.
+2. Individual objects are decrypted into the primary plaintext object database.
+3. The original plaintext branch root is restored and written to the local branch.
+4. Clone checks out the restored root; pull fast-forwards or merges it into the current branch.
+5. `app.workspace.trigger("vault:refresh")` updates the visible vault state after a successful pull.
+
+Merge conflicts and filesystem errors are propagated instead of being hidden.
+
+## Error and concurrency model
+
+- Validation errors are returned with operation-specific messages.
+- Crypto failures never invoke plain Git fallback.
+- Mobile operations return an explicit unsupported error.
+- The ribbon allows only one operation at a time and does not report a null result as success.
+- Independent library profiles can operate independently, while operations on the vault profile are serialized.
+- `.git` and shadow changes must be excluded from recursive synchronization and Vault watchers.
+
+## Verification architecture
+
+The Vitest configuration aliases `obsidian` to a test-only mock and uses Node integration tests for Electron-compatible behavior.
+
+The suite covers:
+
+- profile validation and lifecycle decisions;
+- actual vault-root and exclusion handling;
+- settings changes and manager invalidation;
+- explicit mobile and SSH failures;
+- absence of plain Git fallback;
+- a real vault-to-smart-HTTP integration with Basic auth;
+- independent ciphertext and `git fsck` checks;
+- fresh-vault restoration and subsequent pull.

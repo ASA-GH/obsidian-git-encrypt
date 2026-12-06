@@ -1,301 +1,308 @@
-import type { RepoProfile, SshRepoProfile } from "git-remote-crypto";
+import type { CryptoGitManager, RepoProfile, SecureBinaryData } from "git-remote-crypto";
 import type GitEncryptPlugin from "../main";
 import { getModule } from "./nodeContext";
+import { collectVaultMarkdownFiles, getVaultRoot } from "./vaultFiles";
 
-/**
- * Minimal manager interface — avoids the generic CryptoGitManager<P>
- * and the need for `any` type arguments.
- */
-interface GitManager {
-	addProfile(profile: Record<string, unknown>): void;
-	init(name: string): Promise<void>;
-	pull(name: string): Promise<void>;
-	push(name: string, remote?: string): Promise<void>;
-	commit(
-		name: string,
-		message: string,
-		author?: { name: string; email: string },
-	): Promise<string>;
-	add(name: string, filepath: string | string[]): Promise<void>;
-}
-
-/**
- * Result of a crypto Git operation.
- */
+/** Result of a crypto Git operation. */
 export type CryptoGitResult =
-	| { success: true; output?: string; message: string }
-	| { success: false; error: string };
+  | { success: true; output?: string; message: string }
+  | { success: false; error: string };
 
-/**
- * Lazy-loaded crypto Git service.
- * Loads git-remote-crypto dynamically (Node.js / Electron only).
- * Caches the CryptoKey and CryptoGitManager to avoid re-initialization.
- *
- * On mobile: all methods return failure — the library requires Node fs/http.
- */
+/** Lazy-loaded desktop crypto Git service with cached key and profile manager. */
 class CryptoGitService {
-	/** Lazy-initialized CryptoGitManager. */
-	private manager: GitManager | null = null;
+  private manager: CryptoGitManager | null = null;
+  private managerSignature = "";
+  private masterKey: CryptoKey | null = null;
+  private keyLoaded = false;
+  private keyHex = "";
+  private legacyPathWarningShown = false;
+  private readonly profileName = "git-encrypt-vault";
 
-	/** Lazy-initialized master CryptoKey. */
-	private masterKey: unknown = null;
+  /**
+   * Converts a 64-character hexadecimal key into exactly 32 raw bytes.
+   *
+   * @param hexKey - Hexadecimal master key.
+   * @returns Raw key bytes or null when the format is invalid.
+   */
+  private hexToBytes(hexKey: string): Uint8Array | null {
+    const trimmed = hexKey.trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(trimmed)) return null;
+    const bytes = new Uint8Array(32);
+    for (let index = 0; index < 32; index++) {
+      bytes[index] = Number.parseInt(trimmed.slice(index * 2, index * 2 + 2), 16);
+    }
+    return bytes;
+  }
 
-	/** Whether masterKey has been loaded. */
-	private keyLoaded = false;
+  /**
+   * Imports a new master key and invalidates any manager created with older key material.
+   *
+   * @param keyHex - Hexadecimal master key to import.
+   * @returns True when the key was imported successfully.
+   */
+  async loadKey(keyHex: string): Promise<boolean> {
+    const bytes = this.hexToBytes(keyHex);
+    if (!bytes) return false;
 
-	/** Profile name used to identify this repo in the manager. */
-	private readonly profileName = "git-encrypt-vault";
+    const gitCrypto = getModule<typeof import("git-remote-crypto")>("git-remote-crypto");
+    if (!gitCrypto) return false;
 
-	/**
-	 * Convert a 64-char hex key string to a SecureBinaryData (Uint8Array).
-	 * @param hexKey - 64-character hexadecimal string (32 bytes).
-	 * @returns Uint8Array of raw key bytes, or null if invalid.
-	 */
-	private hexToBytes(hexKey: string): Uint8Array | null {
-		const trimmed = hexKey.trim();
-		if (!/^[0-9a-fA-F]{64}$/.test(trimmed)) {
-			return null;
-		}
-		const bytes = new Uint8Array(32);
-		for (let i = 0; i < 32; i++) {
-			bytes[i] = Number.parseInt(trimmed.slice(i * 2, i * 2 + 2), 16);
-		}
-		return bytes;
-	}
+    this.manager = null;
+    this.managerSignature = "";
+    this.masterKey = null;
+    this.keyLoaded = false;
+    this.keyHex = "";
 
-	/**
-	 * Load the master key (hex string) into a CryptoKey via git-remote-crypto.
-	 * @param keyHex - 64-char hex master key.
-	 * @returns true if loaded, false otherwise.
-	 */
-	async loadKey(keyHex: string): Promise<boolean> {
-		if (this.keyLoaded) return true;
+    try {
+      this.masterKey = await gitCrypto.importMasterKey(bytes as SecureBinaryData);
+      this.keyLoaded = true;
+      this.keyHex = keyHex.trim();
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`GitEncrypt: Failed to load crypto master key: ${message}`);
+      return false;
+    }
+  }
 
-		const bytes = this.hexToBytes(keyHex);
-		if (!bytes) return false;
+  /**
+   * Builds the current HTTPS profile against the actual vault root.
+   *
+   * @param plugin - Main plugin instance with current settings.
+   * @returns The validated profile for the new library contract.
+   */
+  private createProfile(plugin: GitEncryptPlugin): RepoProfile {
+    if (!this.masterKey) throw new Error("Master key is not loaded");
+    if (plugin.settings.transportType === "ssh") {
+      throw new Error("SSH synchronization is not supported in this release");
+    }
 
-		const gitCrypto = getModule<unknown>("git-remote-crypto");
-		if (!gitCrypto) return false;
+    const url = plugin.settings.repositoryUrl.trim();
+    if (!url) throw new Error("Repository URL is required");
 
-		try {
-			this.masterKey = await (
-				gitCrypto as { importMasterKey: (bytes: Uint8Array) => Promise<unknown> }
-			).importMasterKey(bytes);
-			this.keyLoaded = true;
-			return true;
-		} catch (error) {
-			const message =
-				error instanceof Error ? error.message : String(error);
-			console.error(
-				`GitEncrypt: Failed to load crypto master key: ${message}`,
-			);
-			return false;
-		}
-	}
+    const username = plugin.settings.httpUsername.trim() || undefined;
+    const token = plugin.settings.httpToken.trim() || undefined;
+    if (Boolean(username) !== Boolean(token)) {
+      throw new Error("HTTPS username and token must be provided together");
+    }
 
-	/**
-	 * Lazy-initialize the CryptoGitManager with the configured profile.
-	 * Uses zero-config API — no manual fs/http injection.
-	 * The manager resolves httpClient and fs per-profile automatically.
-	 * @param plugin - The plugin instance with settings.
-	 * @returns The manager instance, or null if initialization failed.
-	 */
-	private async getManager(
-		plugin: GitEncryptPlugin,
-	): Promise<GitManager | null> {
-		if (this.manager) return this.manager;
-		if (!this.keyLoaded) return null;
+    if (
+      plugin.settings.localPath.trim() &&
+      plugin.settings.localPath.trim() !== "." &&
+      !this.legacyPathWarningShown
+    ) {
+      this.legacyPathWarningShown = true;
+      console.warn("GitEncrypt: localPath is deprecated; using the actual vault root instead");
+    }
 
-		try {
-			const gitCrypto = getModule<unknown>("git-remote-crypto");
-			if (!gitCrypto) return null;
+    return {
+      name: this.profileName,
+      dir: getVaultRoot(plugin),
+      url,
+      ref: plugin.settings.branch.trim() || "main",
+      remote: plugin.settings.remoteName.trim() || "origin",
+      masterKey: this.masterKey,
+      runtime: "node",
+      transport: { type: "https", username, token },
+    };
+  }
 
-			const createFn = (
-				gitCrypto as { createCryptoGitContext: () => GitManager }
-			).createCryptoGitContext;
-			const manager = createFn();
+  /**
+   * Returns a stable signature used to invalidate stale managers after settings changes.
+   *
+   * @param plugin - Main plugin instance with current settings.
+   * @returns The current profile signature excluding key material.
+   */
+  private getProfileSignature(plugin: GitEncryptPlugin): string {
+    return JSON.stringify({
+      root: getVaultRoot(plugin),
+      url: plugin.settings.repositoryUrl,
+      branch: plugin.settings.branch,
+      remote: plugin.settings.remoteName,
+      transportType: plugin.settings.transportType,
+      username: plugin.settings.httpUsername,
+      token: plugin.settings.httpToken,
+    });
+  }
 
-			const {
-				transportType,
-				repositoryUrl,
-				localPath,
-				branch,
-				remoteName,
-			} = plugin.settings;
-			const baseProfile = {
-				name: this.profileName,
-				url: repositoryUrl,
-				dir: localPath || ".git-encrypted",
-				ref: branch || "main",
-				remote: remoteName || "origin",
-				key: this.masterKey as CryptoKey,
-			};
+  /**
+   * Returns the cached manager or creates a new one when profile settings have changed.
+   *
+   * @param plugin - Main plugin instance with current settings.
+   * @returns The crypto Git manager or null when initialization fails.
+   */
+  private async getManager(plugin: GitEncryptPlugin): Promise<CryptoGitManager | null> {
+    if (!this.keyLoaded || !this.masterKey) return null;
+    const signature = this.getProfileSignature(plugin);
+    if (this.manager && this.managerSignature === signature) return this.manager;
 
-			if (transportType === "ssh") {
-				// SshRepoProfile — has privateKey field → resolveHttpClient auto-creates SSH transport.
-				// Note: omit `fs` so resolveFs picks up node:fs automatically.
-				const profile: SshRepoProfile = {
-					...baseProfile,
-					privateKey: plugin.settings.sshPrivateKeyText || "",
-					port: plugin.settings.sshPort || 22,
-				};
-				if (plugin.settings.sshPassphrase) {
-					profile.passphrase = plugin.settings.sshPassphrase;
-				}
-				manager.addProfile(profile as unknown as Record<string, unknown>);
-			} else {
-				// RepoProfile — no `fs` field → resolveFs auto-imports node:fs.
-				// HTTP auth goes directly on the profile (extra fields for isomorphic-git).
-				const profile: RepoProfile & {
-					httpUsername?: string;
-					httpToken?: string;
-				} = {
-					...baseProfile,
-				};
-				if (plugin.settings.httpUsername && plugin.settings.httpToken) {
-					profile.httpUsername = plugin.settings.httpUsername;
-					profile.httpToken = plugin.settings.httpToken;
-				}
-				manager.addProfile(profile as unknown as Record<string, unknown>);
-			}
+    try {
+      const gitCrypto = getModule<typeof import("git-remote-crypto")>("git-remote-crypto");
+      if (!gitCrypto) return null;
 
-			this.manager = manager;
-			return manager;
-		} catch (error) {
-			const message =
-				error instanceof Error ? error.message : String(error);
-			console.error(
-				`GitEncrypt: Failed to initialize CryptoGitManager: ${message}`,
-			);
-			return null;
-		}
-	}
+      const manager = gitCrypto.createCryptoGitContext();
+      manager.addProfile(this.createProfile(plugin));
+      this.manager = manager;
+      this.managerSignature = signature;
+      return manager;
+    } catch (error) {
+      this.manager = null;
+      this.managerSignature = "";
+      throw error;
+    }
+  }
 
-	/**
-	 * Initialize (or clone) the local encrypted repository.
-	 * Creates the `.git-encrypted/` directory structure with crypto configuration.
-	 */
-	async initRepo(plugin: GitEncryptPlugin): Promise<CryptoGitResult> {
-		const manager = await this.getManager(plugin);
-		if (!manager) {
-			return {
-				success: false,
-				error: "CryptoGitManager not available (mobile or init failed)",
-			};
-		}
+  /**
+   * Checks for an existing .git directory without assuming the process working directory.
+   *
+   * @param plugin - Main plugin instance with the current vault.
+   * @returns True when the vault root already contains Git metadata.
+   */
+  private async hasLocalRepository(plugin: GitEncryptPlugin): Promise<boolean> {
+    const fs = getModule<typeof import("node:fs")>("fs");
+    const path = getModule<typeof import("node:path")>("path");
+    if (!fs || !path) throw new Error("Node filesystem modules are unavailable");
+    try {
+      await fs.promises.access(path.join(getVaultRoot(plugin), ".git"));
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
-		try {
-			await manager.init(this.profileName);
-			return { success: true, message: "Repository initialized." };
-		} catch (error) {
-			const message =
-				error instanceof Error ? error.message : String(error);
-			return { success: false, error: `Init failed: ${message}` };
-		}
-	}
+  /**
+   * Checks whether the remote contains branch history without hiding network or auth failures.
+   *
+   * @param plugin - Main plugin instance with repository and auth settings.
+   * @returns True when at least one remote head exists.
+   */
+  private async hasRemoteHistory(plugin: GitEncryptPlugin): Promise<boolean> {
+    const git = getModule<typeof import("isomorphic-git")>("isomorphic-git");
+    const http = getModule<typeof import("isomorphic-git/http/node")>("isomorphic-git/http/node");
+    if (!git || !http) throw new Error("Git remote inspection modules are unavailable");
 
-	/**
-	 * Pull from remote — downloads and decrypts files.
-	 */
-	async cryptoPull(plugin: GitEncryptPlugin): Promise<CryptoGitResult> {
-		const manager = await this.getManager(plugin);
-		if (!manager) {
-			return { success: false, error: "CryptoGitManager not available" };
-		}
+    const username = plugin.settings.httpUsername.trim();
+    const token = plugin.settings.httpToken.trim();
+    const result = await git.getRemoteInfo({
+      http: http.default,
+      url: plugin.settings.repositoryUrl.trim(),
+      onAuth: username && token
+        ? () => ({ username, password: token })
+        : undefined,
+    });
+    return Object.keys(result.heads ?? {}).length > 0;
+  }
 
-		try {
-			await manager.pull(this.profileName);
-			return {
-				success: true,
-				message: "Pulled and decrypted from remote.",
-			};
-		} catch (error) {
-			const message =
-				error instanceof Error ? error.message : String(error);
-			return { success: false, error: `Pull failed: ${message}` };
-		}
-	}
+  /**
+   * Initializes a new repository or clones an existing remote according to actual state.
+   *
+   * @param plugin - Main plugin instance with current settings.
+   * @returns The lifecycle action result.
+   */
+  async initRepo(plugin: GitEncryptPlugin): Promise<CryptoGitResult> {
+    try {
+      const manager = await this.getManager(plugin);
+      if (!manager) {
+        return { success: false, error: "CryptoGitManager not available (mobile or init failed)" };
+      }
 
-	/**
-	 * Push to remote — encrypts and uploads files.
-	 */
-	async cryptoPush(plugin: GitEncryptPlugin): Promise<CryptoGitResult> {
-		const manager = await this.getManager(plugin);
-		if (!manager) {
-			return { success: false, error: "CryptoGitManager not available" };
-		}
+      if (await this.hasLocalRepository(plugin)) {
+        await manager.init(this.profileName);
+        return { success: true, message: "Repository ready." };
+      }
 
-		try {
-			await manager.push(
-				this.profileName,
-				plugin.settings.remoteName || "origin",
-			);
-			return { success: true, message: "Pushed encrypted to remote." };
-		} catch (error) {
-			const message =
-				error instanceof Error ? error.message : String(error);
-			return { success: false, error: `Push failed: ${message}` };
-		}
-	}
+      if (await this.hasRemoteHistory(plugin)) {
+        await manager.clone(this.profileName);
+        return { success: true, message: "Repository cloned and decrypted." };
+      }
 
-	/**
-	 * Stage all changes and commit.
-	 */
-	async cryptoCommit(
-		plugin: GitEncryptPlugin,
-		message?: string,
-	): Promise<CryptoGitResult> {
-		const manager = await this.getManager(plugin);
-		if (!manager) {
-			return { success: false, error: "CryptoGitManager not available" };
-		}
+      await manager.init(this.profileName);
+      return { success: true, message: "Repository initialized." };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: `Init failed: ${message}` };
+    }
+  }
 
-		const commitMsg =
-			message ||
-			`Git Encrypt auto-commit ${new Date().toISOString().replace(/[:.]/g, "-")}`;
-		const author = {
-			name: plugin.settings.authorName || "Obsidian User",
-			email: plugin.settings.authorEmail || "user@obsidian.md",
-		};
+  /** Pulls and decrypts remote changes after ensuring repository state. */
+  async cryptoPull(plugin: GitEncryptPlugin): Promise<CryptoGitResult> {
+    try {
+      const manager = await this.getManager(plugin);
+      if (!manager) return { success: false, error: "CryptoGitManager not available" };
 
-		try {
-			// Stage all files in the repo directory.
-			await manager.add(this.profileName, ".");
-			const sha = await manager.commit(
-				this.profileName,
-				commitMsg,
-				author,
-			);
-			return {
-				success: true,
-				output: sha,
-				message: `Committed: ${sha.slice(0, 12)}`,
-			};
-		} catch (error) {
-			const message =
-				error instanceof Error ? error.message : String(error);
-			return { success: false, error: `Commit failed: ${message}` };
-		}
-	}
+      const initialized = await this.initRepo(plugin);
+      if (!initialized.success) return initialized;
+      await manager.pull(this.profileName);
+      plugin.app.workspace.trigger("vault:refresh");
+      return { success: true, message: "Pulled and decrypted from remote." };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: `Pull failed: ${message}` };
+    }
+  }
 
-	/**
-	 * Get status of the encrypted repository.
-	 * git-remote-crypto doesn't have a direct status() method — return failure.
-	 * Callers should fall back to plain git status (e.g. via SystemService).
-	 */
-	async cryptoStatus(): Promise<CryptoGitResult> {
-		return { success: false, error: "No status API in git-remote-crypto" };
-	}
+  /** Encrypts and pushes the current plaintext branch after ensuring repository state. */
+  async cryptoPush(plugin: GitEncryptPlugin): Promise<CryptoGitResult> {
+    try {
+      const manager = await this.getManager(plugin);
+      if (!manager) return { success: false, error: "CryptoGitManager not available" };
+
+      const initialized = await this.initRepo(plugin);
+      if (!initialized.success) return initialized;
+      await manager.push(this.profileName, plugin.settings.remoteName || "origin");
+      return { success: true, message: "Pushed encrypted to remote." };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: `Push failed: ${message}` };
+    }
+  }
+
+  /** Stages eligible vault Markdown files and creates a plaintext local commit. */
+  async cryptoCommit(
+    plugin: GitEncryptPlugin,
+    message?: string,
+  ): Promise<CryptoGitResult> {
+    const commitMessage = message ||
+      `Git Encrypt auto-commit ${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    const author = {
+      name: plugin.settings.authorName || "Obsidian User",
+      email: plugin.settings.authorEmail || "user@obsidian.md",
+    };
+
+    try {
+      const manager = await this.getManager(plugin);
+      if (!manager) return { success: false, error: "CryptoGitManager not available" };
+
+      const initialized = await this.initRepo(plugin);
+      if (!initialized.success) return initialized;
+      const filepaths = collectVaultMarkdownFiles(plugin);
+      if (filepaths.length === 0) {
+        return { success: false, error: "No Markdown notes are eligible for staging" };
+      }
+
+      await manager.add(this.profileName, filepaths);
+      const sha = await manager.commit(this.profileName, commitMessage, author);
+      return {
+        success: true,
+        output: sha,
+        message: `Committed: ${sha.slice(0, 12)}`,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: `Commit failed: ${message}` };
+    }
+  }
 }
 
-/**
- * Singleton instance — created on first access.
- */
 let instance: CryptoGitService | null = null;
 
+/** Returns the process-wide lazy crypto Git service instance. */
 export function getCryptoGitService(): CryptoGitService {
-	if (!instance) {
-		instance = new CryptoGitService();
-	}
-	return instance;
+  if (!instance) instance = new CryptoGitService();
+  return instance;
+}
+
+/** Resets the singleton so tests can start with fresh key and manager state. */
+export function resetCryptoGitServiceForTests(): void {
+  instance = null;
 }

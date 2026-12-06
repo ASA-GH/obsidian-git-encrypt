@@ -1,12 +1,17 @@
 import type GitEncryptPlugin from "../main";
 import { getModule, isMobile } from "./nodeContext";
 import { getCryptoGitService } from "./cryptoGitService";
+import { getVaultRoot } from "./vaultFiles";
 
 /**
  * Minimal interface definition for the native Node.js 'child_process' module.
  */
 interface ChildProcessModule {
-	exec: (cmd: string, cb: (err: unknown, stdout: string) => void) => void;
+	exec: (
+		cmd: string,
+		options: { cwd?: string },
+		cb: (err: unknown, stdout: string) => void,
+	) => void;
 }
 
 /**
@@ -79,12 +84,14 @@ export class SystemService {
 	 *
 	 * @param cmd - The terminal shell command string to evaluate.
 	 * @param timeout - Maximum milliseconds before aborting (default 30_000).
+	 * @param cwd - Optional working directory for the command, such as the actual vault root.
 	 * @returns The command output on success, `""` if the command produced no output (success or failure),
 	 *          or `null` if the platform does not support execution (mobile / missing module).
 	 */
 	async execDesktopCommand(
 		cmd: string,
 		timeout: number = 30_000,
+		cwd?: string,
 	): Promise<string | null> {
 		if (isMobile) return null;
 
@@ -99,7 +106,7 @@ export class SystemService {
 				reject(error);
 			}, timeout);
 
-			childProcess.exec(cmd, (err: unknown, stdout: string) => {
+			childProcess.exec(cmd, { cwd }, (err: unknown, stdout: string) => {
 				window.clearTimeout(timer);
 				if (err) {
 					console.error(
@@ -356,7 +363,7 @@ export class SystemService {
 	 * Only executes on desktop platforms.
 	 */
 	async gitStatus(): Promise<string | null> {
-		return this.execDesktopCommand("git status --short");
+		return this.execDesktopCommand("git status --short", 30_000, getVaultRoot(this.plugin));
 	}
 
 	/**
@@ -365,10 +372,13 @@ export class SystemService {
 	 * Only executes on desktop platforms.
 	 */
 	async gitCommit(): Promise<string | null> {
+		const cwd = getVaultRoot(this.plugin);
 		const ts = new Date().toISOString().replace(/[:.]/g, "-");
-		await this.execDesktopCommand("git add -A");
+		await this.execDesktopCommand("git add -A", 30_000, cwd);
 		return this.execDesktopCommand(
 			`git commit -m "Git Encrypt auto-commit ${ts}"`,
+			30_000,
+			cwd,
 		);
 	}
 
@@ -379,7 +389,7 @@ export class SystemService {
 	 * @param branch - Branch to merge (e.g., "main").
 	 */
 	async gitMerge(branch: string): Promise<string | null> {
-		return this.execDesktopCommand(`git merge ${branch}`);
+		return this.execDesktopCommand(`git merge ${branch}`, 30_000, getVaultRoot(this.plugin));
 	}
 
 	/**
@@ -389,7 +399,7 @@ export class SystemService {
 	async gitPull(): Promise<string | null> {
 		const remote = this.plugin.settings.remoteName || "origin";
 		const branch = this.plugin.settings.branch || "main";
-		return this.execDesktopCommand(`git pull ${remote} ${branch}`);
+		return this.execDesktopCommand(`git pull ${remote} ${branch}`, 30_000, getVaultRoot(this.plugin));
 	}
 
 	/**
@@ -399,65 +409,41 @@ export class SystemService {
 	async gitPush(): Promise<string | null> {
 		const remote = this.plugin.settings.remoteName || "origin";
 		const branch = this.plugin.settings.branch || "main";
-		return this.execDesktopCommand(`git push ${remote} ${branch}`);
+		return this.execDesktopCommand(`git push ${remote} ${branch}`, 30_000, getVaultRoot(this.plugin));
 	}
 
 	/**
 	 * Pulls from remote via git-remote-crypto (encrypted pull + decrypt).
-	 * Returns the crypto result message, or falls back to plain git pull.
+	 * Returns the crypto result message or throws an error without plaintext fallback.
 	 * Only executes on desktop platforms.
 	 */
 	async cryptoPull(): Promise<string | null> {
 		if (isMobile) {
-			return this.execDesktopCommand(
-				`git pull ${this.plugin.settings.remoteName || "origin"} ${this.plugin.settings.branch || "main"}`,
-			);
+			throw new Error("Encrypted synchronization is not supported on mobile");
 		}
 
-		const cryptoService = getCryptoGitService();
-		const result = await cryptoService.cryptoPull(this.plugin);
-
-		if (result.success) {
-			return result.message;
+		const result = await getCryptoGitService().cryptoPull(this.plugin);
+		if (!result.success) {
+			throw new Error(result.error);
 		}
-
-		// Fallback: try plain git pull.
-		try {
-			return await this.execDesktopCommand(
-				`git pull ${this.plugin.settings.remoteName || "origin"} ${this.plugin.settings.branch || "main"}`,
-			);
-		} catch {
-			return null;
-		}
+		return result.message;
 	}
 
 	/**
 	 * Pushes to remote via git-remote-crypto (encrypt + push).
-	 * Returns the crypto result message, or falls back to plain git push.
+	 * Returns the crypto result message or throws an error without plaintext fallback.
 	 * Only executes on desktop platforms.
 	 */
 	async cryptoPush(): Promise<string | null> {
 		if (isMobile) {
-			return this.execDesktopCommand(
-				`git push ${this.plugin.settings.remoteName || "origin"} ${this.plugin.settings.branch || "main"}`,
-			);
+			throw new Error("Encrypted synchronization is not supported on mobile");
 		}
 
-		const cryptoService = getCryptoGitService();
-		const result = await cryptoService.cryptoPush(this.plugin);
-
-		if (result.success) {
-			return result.message;
+		const result = await getCryptoGitService().cryptoPush(this.plugin);
+		if (!result.success) {
+			throw new Error(result.error);
 		}
-
-		// Fallback: try plain git push.
-		try {
-			return await this.execDesktopCommand(
-				`git push ${this.plugin.settings.remoteName || "origin"} ${this.plugin.settings.branch || "main"}`,
-			);
-		} catch {
-			return null;
-		}
+		return result.message;
 	}
 
 	/**
@@ -466,26 +452,14 @@ export class SystemService {
 	 */
 	async cryptoCommit(): Promise<string | null> {
 		if (isMobile) {
-			await this.execDesktopCommand("git add -A");
-			const ts = new Date().toISOString().replace(/[:.]/g, "-");
-			return this.execDesktopCommand(
-				`git commit -m "Git Encrypt auto-commit ${ts}"`,
-			);
+			throw new Error("Encrypted synchronization is not supported on mobile");
 		}
 
-		const cryptoService = getCryptoGitService();
-		const result = await cryptoService.cryptoCommit(this.plugin);
-
-		if (result.success) {
-			return result.output || "";
+		const result = await getCryptoGitService().cryptoCommit(this.plugin);
+		if (!result.success) {
+			throw new Error(result.error);
 		}
-
-		// Fallback: plain git commit.
-		await this.execDesktopCommand("git add -A");
-		const ts = new Date().toISOString().replace(/[:.]/g, "-");
-		return this.execDesktopCommand(
-			`git commit -m "Git Encrypt auto-commit ${ts}"`,
-		);
+		return result.output || "";
 	}
 
 	/**
@@ -494,18 +468,9 @@ export class SystemService {
 	 */
 	async cryptoStatus(): Promise<string | null> {
 		if (isMobile) {
-			return this.execDesktopCommand("git status --short");
+			throw new Error("Encrypted synchronization is not supported on mobile");
 		}
-
-		const cryptoService = getCryptoGitService();
-		const result = await cryptoService.cryptoStatus();
-
-		if (result.success && result.output) {
-			return result.output;
-		}
-
-		// Fallback: plain git status.
-		return this.execDesktopCommand("git status --short");
+		return this.gitStatus();
 	}
 }
 
